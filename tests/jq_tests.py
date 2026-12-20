@@ -473,3 +473,119 @@ class TestConvenienceFunctions(object):
         assert_equal(3, next(iterator))
         assert_equal(4, next(iterator))
         assert_equal("end", next(iterator, "end"))
+
+
+class TestThreadSafety(object):
+    def test_importing_jq_does_not_enable_gil_on_free_threaded_python(self):
+        import subprocess
+        import sys
+        import sysconfig
+
+        if not sysconfig.get_config_var("Py_GIL_DISABLED"):
+            return
+
+        result = subprocess.run(
+            [
+                sys.executable,
+                "-Werror::RuntimeWarning",
+                "-c",
+                "import sys, jq; assert not sys._is_gil_enabled()",
+            ],
+            capture_output=True,
+            text=True,
+        )
+        assert result.returncode == 0, result.stderr
+
+    def test_shared_program_can_be_executed_concurrently(self):
+        import threading
+
+        program = jq.compile('{n: (. + 1), match: (tostring | test("^[0-9]+$"))}')
+        num_threads = 8
+        iterations = 200
+        barrier = threading.Barrier(num_threads)
+        errors = []
+
+        def worker(tid):
+            try:
+                barrier.wait()
+                for i in range(iterations):
+                    val = tid * iterations + i
+                    out = program.input_value(val).first()
+                    assert out == {"n": val + 1, "match": True}
+            except BaseException as exc:
+                errors.append(exc)
+
+        threads = [threading.Thread(target=worker, args=(t,)) for t in range(num_threads)]
+        for t in threads:
+            t.start()
+        for t in threads:
+            t.join()
+
+        assert_equal([], errors)
+
+    def test_concurrent_compilation_and_errors_do_not_leak(self):
+        import threading
+
+        num_threads = 8
+        iterations = 50
+        barrier = threading.Barrier(num_threads)
+        errors = []
+
+        def worker(tid):
+            try:
+                barrier.wait()
+                for i in range(iterations):
+                    if (tid + i) % 2 == 0:
+                        out = jq.compile(". + $x", args={"x": tid}).input_value(i).first()
+                        assert out == i + tid
+                    else:
+                        try:
+                            jq.compile("!")
+                            raise AssertionError("Expected ValueError")
+                        except ValueError:
+                            pass
+            except BaseException as exc:
+                errors.append(exc)
+
+        threads = [threading.Thread(target=worker, args=(t,)) for t in range(num_threads)]
+        for t in threads:
+            t.start()
+        for t in threads:
+            t.join()
+
+        assert_equal([], errors)
+
+    def test_shared_iterator_can_be_consumed_concurrently(self):
+        import threading
+
+        total = 2000
+        program = jq.compile('range(%d) | {n: ., ok: (tostring | test("[0-9]+"))}' % total)
+        iterator = iter(program.input_value(None))
+        num_threads = 8
+        barrier = threading.Barrier(num_threads)
+        collected = []
+        lock = threading.Lock()
+        errors = []
+
+        def worker():
+            try:
+                barrier.wait()
+                local = []
+                for item in iterator:
+                    assert item["ok"] is True
+                    local.append(item["n"])
+                with lock:
+                    collected.extend(local)
+            except BaseException as exc:
+                with lock:
+                    errors.append(exc)
+
+        threads = [threading.Thread(target=worker) for _ in range(num_threads)]
+        for t in threads:
+            t.start()
+        for t in threads:
+            t.join()
+
+        assert_equal([], errors)
+        assert_equal(total, len(collected))
+        assert_equal(set(range(total)), set(collected))
