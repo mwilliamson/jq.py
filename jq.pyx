@@ -1,3 +1,5 @@
+# cython: freethreading_compatible = True
+
 import io
 import json
 import threading
@@ -195,7 +197,7 @@ cdef jq_state* _compile(object program_bytes, object args) except NULL:
     cdef jq_state *jq = jq_init()
     cdef _ErrorStore error_store
     cdef jv jv_args
-    cdef int compiled
+    cdef int compiled = 0
     try:
         if not jq:
             raise Exception("jq_init failed")
@@ -204,13 +206,15 @@ cdef jq_state* _compile(object program_bytes, object args) except NULL:
 
         with _compilation_lock:
             jq_set_error_cb(jq, _store_error, <void*>error_store)
-
-            if args is None:
-                compiled = jq_compile(jq, program_bytes)
-            else:
-                args_bytes = json.dumps(args).encode("utf-8")
-                jv_args = jv_parse(PyBytes_AsString(args_bytes))
-                compiled = jq_compile_args(jq, program_bytes, jv_args)
+            try:
+                if args is None:
+                    compiled = jq_compile(jq, program_bytes)
+                else:
+                    args_bytes = json.dumps(args).encode("utf-8")
+                    jv_args = jv_parse(PyBytes_AsString(args_bytes))
+                    compiled = jq_compile_args(jq, program_bytes, jv_args)
+            finally:
+                jq_set_error_cb(jq, NULL, NULL)
 
             if error_store.has_errors():
                 raise ValueError(error_store.error_string())
@@ -220,7 +224,6 @@ cdef jq_state* _compile(object program_bytes, object args) except NULL:
     except:
         jq_teardown(&jq)
         raise
-    # TODO: unset error callback?
 
     return jq
 
@@ -289,20 +292,23 @@ cdef class _JqStatePool(object):
         jq_teardown(&self._jq_state)
 
     cdef jq_state* acquire(self):
+        cdef jq_state* state = NULL
         with self._lock:
-            if self._jq_state == NULL:
-                return _compile(self._program_bytes, args=self._args)
-            else:
-                state = self._jq_state
-                self._jq_state = NULL
-                return state
+            state = self._jq_state
+            self._jq_state = NULL
+        if state == NULL:
+            return _compile(self._program_bytes, args=self._args)
+        return state
 
     cdef void release(self, jq_state* state):
+        cdef bint should_teardown = False
         with self._lock:
             if self._jq_state == NULL:
                 self._jq_state = state
             else:
-                jq_teardown(&state)
+                should_teardown = True
+        if should_teardown:
+            jq_teardown(&state)
 
 
 cdef class _Program(object):
@@ -390,10 +396,15 @@ cdef class _ResultIterator(object):
     cdef bytes _bytes_input
     cdef bint _slurp
     cdef bint _ready
+    cdef object _lock
 
     def __dealloc__(self):
-        self._jq_state_pool.release(self._jq)
-        jv_parser_free(self._parser)
+        if self._jq != NULL:
+            self._jq_state_pool.release(self._jq)
+            self._jq = NULL
+        if self._parser != NULL:
+            jv_parser_free(self._parser)
+            self._parser = NULL
 
     def __cinit__(self, _JqStatePool jq_state_pool, bytes bytes_input, *, bint slurp):
         self._jq_state_pool = jq_state_pool
@@ -401,6 +412,7 @@ cdef class _ResultIterator(object):
         self._bytes_input = bytes_input
         self._slurp = slurp
         self._ready = False
+        self._lock = threading.Lock()
         cdef jv_parser* parser = jv_parser_new(0)
         cdef char* cbytes_input
         cdef ssize_t clen_input
@@ -412,22 +424,23 @@ cdef class _ResultIterator(object):
         return self
 
     def __next__(self):
-        while True:
-            if not self._ready:
-                self._ready_next_input()
-                self._ready = True
+        with self._lock:
+            while True:
+                if not self._ready:
+                    self._ready_next_input()
+                    self._ready = True
 
-            result = jq_next(self._jq)
-            if jv_is_valid(result):
-                return _jv_to_python(result)
-            elif jv_invalid_has_msg(jv_copy(result)):
-                error_message = jv_invalid_get_msg(result)
-                message = _jq_error_to_py_string(error_message)
-                jv_free(error_message)
-                raise ValueError(message)
-            else:
-                jv_free(result)
-                self._ready = False
+                result = jq_next(self._jq)
+                if jv_is_valid(result):
+                    return _jv_to_python(result)
+                elif jv_invalid_has_msg(jv_copy(result)):
+                    error_message = jv_invalid_get_msg(result)
+                    message = _jq_error_to_py_string(error_message)
+                    jv_free(error_message)
+                    raise ValueError(message)
+                else:
+                    jv_free(result)
+                    self._ready = False
 
     cdef bint _ready_next_input(self) except 1:
         cdef int jq_flags = 0
@@ -498,3 +511,13 @@ cdef unicode jv_string_to_py_string(jv value):
     cdef int length = jv_string_length_bytes(jv_copy(value))
     cdef char* string_value = jv_string_value(value)
     return string_value[:length].decode("utf-8")
+
+
+# Eagerly initialize libjq and Oniguruma global state while holding the import
+# lock so concurrent first-use in free-threaded Python does not race inside
+# onig_initialize().
+try:
+    first('test("a")', value="a")
+except ValueError:
+    # System libjq may be built without Oniguruma support.
+    pass
